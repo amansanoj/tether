@@ -46,6 +46,20 @@ const htmlOutput = htmlSource.replace(
 
 await Bun.write(join(DIST_DIR, "index.html"), htmlOutput);
 
+// Copy static assets from client/public to dist
+const PUBLIC_DIR = join(CLIENT_DIR, "public");
+if (existsSync(PUBLIC_DIR)) {
+  const publicFiles = await Array.fromAsync(
+    new Bun.Glob("*").scan({ cwd: PUBLIC_DIR })
+  );
+  for (const file of publicFiles) {
+    const src = join(PUBLIC_DIR, file);
+    const dest = join(DIST_DIR, file);
+    await Bun.write(dest, Bun.file(src));
+    console.log(`  dist/${file}`);
+  }
+}
+
 console.log("Build complete:");
 console.log(`  dist/index.html`);
 console.log(`  dist/assets/${bundledFileName}`);

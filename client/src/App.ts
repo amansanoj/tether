@@ -28,6 +28,30 @@ interface Route {
 
 const NAME_KEY = "tether:displayName";
 
+function updateMetaTags(title: string, description?: string): void {
+  document.title = title;
+  
+  // Update og:title
+  const ogTitle = document.querySelector('meta[property="og:title"]');
+  if (ogTitle) ogTitle.setAttribute("content", title);
+  
+  // Update twitter:title
+  const twitterTitle = document.querySelector('meta[name="twitter:title"]');
+  if (twitterTitle) twitterTitle.setAttribute("content", title);
+  
+  // Update description if provided
+  if (description) {
+    const metaDesc = document.querySelector('meta[name="description"]');
+    if (metaDesc) metaDesc.setAttribute("content", description);
+    
+    const ogDesc = document.querySelector('meta[property="og:description"]');
+    if (ogDesc) ogDesc.setAttribute("content", description);
+    
+    const twitterDesc = document.querySelector('meta[name="twitter:description"]');
+    if (twitterDesc) twitterDesc.setAttribute("content", description);
+  }
+}
+
 function parseLocation(): Route {
   const path = window.location.pathname;
 
@@ -103,17 +127,22 @@ export function createApp(): HTMLElement {
     // Clear current content
     container.innerHTML = "";
 
+    // Update page title and meta tags based on route
     switch (route.view) {
       case "home":
+        updateMetaTags("Tether", "Watch videos together in perfect sync. Create a room, invite friends, and enjoy sub-second synchronized playback with live chat.");
         renderHome();
         break;
       case "room":
+        updateMetaTags(`Tether - ${route.roomCode}`, `Join watch room ${route.roomCode}. Watch videos together in perfect sync with live chat.`);
         renderRoom(route.roomCode!);
         break;
       case "chatonly":
+        updateMetaTags(`Tether - ${route.roomCode}`, `Chat for room ${route.roomCode}.`);
         renderChatOnly(route.roomCode!);
         break;
       case "notfound":
+        updateMetaTags("Tether - Page Not Found");
         renderNotFound();
         break;
     }
