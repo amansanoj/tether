@@ -179,13 +179,17 @@ def run_command(
     bot: "DiscordBot",
     total_duration: float = 0.0,
     progress_message_id: Optional[str] = None,
+    progress_kind: str = "encode",
 ) -> None:
     """
     Run a subprocess, streaming output to stdout.
 
-    When total_duration is provided, parses ffmpeg progress lines and edits
-    progress_message_id in place on each 5% boundary. A single Discord message
-    is updated rather than a new one sent per tick.
+    When total_duration is provided and progress_kind == "encode", parses
+    ffmpeg progress lines and edits progress_message_id in place on each 5%
+    boundary. When progress_kind == "download", parses aria2c's own percent/
+    speed/ETA output instead — aria2c already reports these directly, no
+    duration tracking needed. Either way, a single Discord message is updated
+    rather than a new one sent per tick.
     """
     cmd_str = " ".join(shlex.quote(a) for a in command)
     print(f"\n[{step_name}] {cmd_str}")
@@ -202,6 +206,9 @@ def run_command(
     last_reported_percent = 0
     time_pattern  = re.compile(r"time=(\d{2}):(\d{2}):(\d{2}\.\d+)")
     speed_pattern = re.compile(r"speed=\s*(\d+(?:\.\d+)?)x")
+    # aria2c summary line, e.g.:
+    # [#1a2b3c 4.2GiB/11.4GiB(37%) CN:8 DL:45MiB ETA:2m45s]
+    aria_pattern  = re.compile(r"\((\d{1,3})%\).*?DL:([\d.]+[KMG]?i?B).*?ETA:([^\]\s]+)")
 
     for line in process.stdout:  # type: ignore[union-attr]
         print(line, end="")
@@ -209,7 +216,7 @@ def run_command(
         if len(output_lines) > 50:
             output_lines.pop(0)
 
-        if total_duration > 0 and progress_message_id:
+        if total_duration > 0 and progress_message_id and progress_kind == "encode":
             time_match = time_pattern.search(line)
             if time_match:
                 h, m, s = time_match.groups()
@@ -237,6 +244,22 @@ def run_command(
                         color=DISCORD_COLOR_SECONDARY,
                     )
 
+        elif progress_message_id and progress_kind == "download":
+            aria_match = aria_pattern.search(line)
+            if aria_match:
+                percent_str, dl_speed, eta_str = aria_match.groups()
+                percent  = int(percent_str)
+                boundary = (percent // 5) * 5
+                if boundary > last_reported_percent and boundary < 100:
+                    last_reported_percent = boundary
+                    bar = build_progress_bar(boundary)
+                    bot.edit(
+                        progress_message_id,
+                        title=f"{TH_DOWNLOAD} Downloading — {boundary}%",
+                        description=f"{bar}\nSpeed: {dl_speed}/s  ETA: {eta_str}",
+                        color=DISCORD_COLOR_SECONDARY,
+                    )
+
     process.wait()
 
     if process.returncode != 0:
@@ -248,13 +271,30 @@ def run_command(
         )
         raise RuntimeError(f"'{step_name}' exited with code {process.returncode}")
 
+def get_codecs(
+    file_path: str,
+    audio_index: int,
+    audio_lang: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str], str]:
+    """
+    Picks video codec + the target audio stream's codec + its -map selector.
 
-def get_codecs(file_path: str) -> Tuple[Optional[str], Optional[str]]:
+    Selection priority for audio:
+      1. audio_lang, matched against each audio stream's `tags.language`
+         (case-insensitive, e.g. "eng" matches "eng"/"ENG"). First match wins.
+      2. audio_index, if audio_lang wasn't given or no stream matched it.
+      3. Falls back to index 0 if audio_index is out of range.
+
+    tags.language is whatever the muxer wrote (usually a 3-letter ISO 639-2
+    code like "eng"/"ita", occasionally a 2-letter code) — not guaranteed
+    present, so missing/untagged streams are just skipped during the
+    language pass rather than erroring.
+    """
     try:
         raw = subprocess.check_output(
             [
                 "ffprobe", "-v", "error",
-                "-show_entries", "stream=codec_type,codec_name",
+                "-show_entries", "stream=codec_type,codec_name:stream_tags=language",
                 "-of", "json",
                 file_path,
             ],
@@ -263,11 +303,40 @@ def get_codecs(file_path: str) -> Tuple[Optional[str], Optional[str]]:
         )
         streams = json.loads(raw).get("streams", [])
         v = next((s["codec_name"] for s in streams if s.get("codec_type") == "video"), None)
-        a = next((s["codec_name"] for s in streams if s.get("codec_type") == "audio"), None)
-        return v, a
+
+        audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+
+        # Safety check: if there's no audio at all
+        if not audio_streams:
+            return v, None, "0:a?"
+
+        selected_index: Optional[int] = None
+
+        if audio_lang:
+            wanted = audio_lang.strip().lower()
+            for i, s in enumerate(audio_streams):
+                lang = (s.get("tags", {}) or {}).get("language", "")
+                if lang.strip().lower() == wanted:
+                    selected_index = i
+                    break
+            if selected_index is None:
+                print(
+                    f"Warning: No audio stream tagged language='{audio_lang}'. "
+                    f"Falling back to audio_index={audio_index}."
+                )
+
+        if selected_index is None:
+            if audio_index >= len(audio_streams) or audio_index < 0:
+                print(f"Warning: Audio index {audio_index} out of range. Falling back to 0.")
+                audio_index = 0
+            selected_index = audio_index
+
+        a_codec = audio_streams[selected_index].get("codec_name")
+        a_map = f"0:a:{selected_index}"  # This maps exactly to ffmpeg's zero-indexed audio syntax
+
+        return v, a_codec, a_map
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(f"ffprobe failed on '{file_path}': {exc}") from exc
-
 
 def get_video_duration(file_path: str) -> float:
     try:
@@ -387,12 +456,14 @@ def transcode_and_upload(
     r2_endpoint: str,
     bot: "DiscordBot",
     label: str,
+    audio_index: int,
+    audio_lang: Optional[str] = None,
 ) -> None:
     """
     Transcode or remux a single source file to output_path, then upload to R2.
     label is used in notification titles to identify the file (e.g. 'S01E03').
     """
-    v_codec, a_codec = get_codecs(source_file)
+    v_codec, a_codec, a_map = get_codecs(source_file, audio_index, audio_lang)
 
     if v_codec == "h264" and a_codec == "aac":
         bot.send(
@@ -403,7 +474,12 @@ def transcode_and_upload(
             ),
         )
         run_command(
-            ["ffmpeg", "-hide_banner", "-y", "-i", source_file, "-c", "copy", output_path],
+            [
+                "ffmpeg", "-hide_banner", "-y", "-i", source_file,
+                "-map", "0:v:0", "-map", a_map,
+                "-map_metadata", "0",
+                "-c", "copy", output_path,
+            ],
             f"Remux {label}",
             bot,
         )
@@ -421,15 +497,30 @@ def transcode_and_upload(
         run_command(
             [
                 "ffmpeg", "-hide_banner", "-y",
+                # hwaccel_output_format keeps decoded frames resident in GPU
+                # memory for the whole pipeline. Without it, ffmpeg decodes on
+                # the GPU but copies each frame back to system RAM before
+                # handing it to nvenc — that CPU<->GPU roundtrip is why nvenc
+                # sits at ~10% utilization instead of being kept fed.
                 "-hwaccel", "cuda",
+                "-hwaccel_output_format", "cuda",
                 "-i", source_file,
-                "-map", "0:v:0", "-map", "0:a", "-map", "0:s?",
+                # Subtitles intentionally dropped. Some releases carry dozens
+                # of subtitle tracks, and any image-based track (PGS/VobSub)
+                # among them makes ffmpeg exit non-zero when forced into
+                # mov_text (which is text-only) — that's what was killing
+                # every episode here at stream #0:33. Simplest fix: don't
+                # carry subtitles through at all.
+                "-map", "0:v:0", "-map", a_map,
                 "-map_metadata", "0",
-                "-c:v", "h264_nvenc", "-preset", "p6", "-tune", "hq",
+                # p6/hq is tuned for max quality-per-bit, not throughput — at a
+                # fixed 3Mbps target the quality gain over p4 is marginal but
+                # it burns much more GPU time per frame. p4 keeps nvenc busy
+                # instead of bottlenecked on its own internal RDO search.
+                "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq",
                 "-b:v", "3M", "-maxrate", "3.5M", "-bufsize", "6M",
-                "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "320k",
-                "-c:s", "mov_text",
+                "-vf", "scale_cuda=format=yuv420p",
+                "-c:a", "aac", "-ac", "2", "-b:a", "320k",
                 output_path,
             ],
             f"Transcode {label}",
@@ -447,7 +538,7 @@ def transcode_and_upload(
                 color=DISCORD_COLOR_PRIMARY,
             )
 
-    bot.send(
+    upload_msg_id = bot.send(
         title=f"{TH_UPLOAD} Upload started — {label}",
         description=f"Transferring `{r2_key}` to R2.",
     )
@@ -461,6 +552,20 @@ def transcode_and_upload(
         f"Upload {label}",
         bot,
     )
+    # NOTE on r2_key: for a series (is_series=True) each file gets its own
+    # key "{batch_uuid}/{stem}.mp4" — that's intentional, since multiple
+    # episodes share one batch_uuid folder. A single movie instead gets
+    # "{batch_uuid}.mp4" with no folder. If a "batch" ever produces exactly
+    # one file that should still be treated as a series (e.g. a single-
+    # episode drop from a show), it will currently be keyed as a movie —
+    # that's a is_series classification choice made by the caller, not a
+    # bug in this function.
+    bot.send_or_edit(
+        title=f"{TH_SUCCESS} Upload complete — {label}",
+        description=f"Uploaded to `s3://{r2_bucket}/{r2_key}`.",
+        color=DISCORD_COLOR_PRIMARY,
+        message_id=upload_msg_id,
+    )
     cleanup(output_path)
 
 
@@ -470,7 +575,7 @@ def transcode_and_upload(
     timeout=14400,
     secrets=[modal.Secret.from_name("tether-agent")],
 )
-def process_movie(magnet_link: str) -> None:
+def process_movie(magnet_link: str, audio_index: int = 0, audio_lang: Optional[str] = None) -> None:
     os.environ["AWS_ACCESS_KEY_ID"]     = os.environ.get("R2_ACCESS_KEY_ID", "")
     os.environ["AWS_SECRET_ACCESS_KEY"] = os.environ.get("R2_SECRET_ACCESS_KEY", "")
 
@@ -491,7 +596,7 @@ def process_movie(magnet_link: str) -> None:
         validate_magnet(magnet_link)
 
         # -- Step 1: Download -------------------------------------------------
-        bot.send(
+        download_msg_id = bot.send(
             title=f"{TH_DOWNLOAD} Download started",
             description="Torrent download dispatched to Modal. Waiting on peers.",
         )
@@ -499,15 +604,34 @@ def process_movie(magnet_link: str) -> None:
             [
                 "aria2c",
                 "--seed-time=0",
-                "--summary-interval=5",
+                "--summary-interval=2",
                 "--max-overall-upload-limit=1K",
-                "--enable-dht6=false",   # IPv6 unavailable on Modal, don't waste time
+                "--enable-dht6=false",         # IPv6 unavailable on Modal, don't waste time
+                # -- swarm/connection tuning --------------------------------------
+                # Defaults are conservative (aria2c assumes a shared home connection).
+                # Modal boxes sit on fat datacenter uplinks, so push concurrency hard.
+                "--bt-max-peers=200",          # default 55 — allow a much bigger swarm
+                "--bt-request-peer-speed-limit=50M",
+                "--max-connection-per-server=16",
+                "--split=16",                  # parallel pieces per file
+                "--min-split-size=1M",
+                "--bt-tracker-connect-timeout=5",
+                "--bt-stop-timeout=0",
                 f"--dir={download_dir}",
                 magnet_link,
             ],
             "Torrent download",
             bot,
+            progress_message_id=download_msg_id,
+            progress_kind="download",
         )
+        if download_msg_id:
+            bot.edit(
+                download_msg_id,
+                title=f"{TH_DOWNLOAD} Download — 100%",
+                description=f"{build_progress_bar(100)}\nDownload finished.",
+                color=DISCORD_COLOR_PRIMARY,
+            )
 
         # -- Step 2: Locate all video files, sorted by name -------------------
         video_files = sorted(
@@ -540,7 +664,7 @@ def process_movie(magnet_link: str) -> None:
 
         for i, source_file in enumerate(video_files, start=1):
             stem     = os.path.splitext(os.path.basename(source_file))[0]
-            r2_key   = f"{batch_uuid}/{stem}.mp4" if is_series else f"{batch_uuid}.mp4"
+            r2_key   = f"{batch_uuid}/{i}.mp4" if is_series else f"{batch_uuid}.mp4"
             out_path = f"/tmp/{batch_uuid}_{i}.mp4"
             label    = f"{i}/{len(video_files)} — {stem}" if is_series else stem
 
@@ -553,6 +677,8 @@ def process_movie(magnet_link: str) -> None:
                     r2_endpoint=r2_endpoint,
                     bot=bot,
                     label=label,
+		    audio_index=audio_index,
+                    audio_lang=audio_lang,
                 )
                 uploaded.append(r2_key)
             except Exception as exc:
@@ -624,5 +750,14 @@ def trigger_pipeline(data: Dict[str, Any]) -> Dict[str, str]:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    process_movie.spawn(magnet)
+    try:
+        audio_index = int(data.get("audio_index", 0))
+    except (TypeError, ValueError):
+        audio_index = 0
+
+    audio_lang = data.get("audio_lang") or None
+    if audio_lang is not None and not isinstance(audio_lang, str):
+        audio_lang = None
+
+    process_movie.spawn(magnet, audio_index, audio_lang)
     return {"status": "Pipeline dispatched."}
