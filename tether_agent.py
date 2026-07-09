@@ -63,6 +63,8 @@ webhook_image = (
 
 app = modal.App("tether-agent")
 
+shared_volume = modal.Volume.from_name("tether-storage", create_if_missing=True)
+
 # ---------------------------------------------------------------------------
 # Discord bot client
 # ---------------------------------------------------------------------------
@@ -571,26 +573,18 @@ def transcode_and_upload(
 
 @app.function(
     image=transcoder_image,
-    gpu="T4",
-    timeout=14400,
+    timeout=86400,
     secrets=[modal.Secret.from_name("tether-agent")],
+    volumes={"/data": shared_volume},
 )
-def process_movie(magnet_link: str, audio_index: int = 0, audio_lang: Optional[str] = None) -> None:
-    os.environ["AWS_ACCESS_KEY_ID"]     = os.environ.get("R2_ACCESS_KEY_ID", "")
-    os.environ["AWS_SECRET_ACCESS_KEY"] = os.environ.get("R2_SECRET_ACCESS_KEY", "")
-
+def download_movie(magnet_link: str, audio_index: int = 0, audio_lang: Optional[str] = None) -> None:
     bot = DiscordBot(
         token=os.environ.get("DISCORD_BOT_TOKEN"),
         channel_id=os.environ.get("DISCORD_CHANNEL_ID"),
     )
-    r2_endpoint = os.environ.get("R2_ENDPOINT_URL")
-    r2_bucket   = os.environ.get("R2_BUCKET", "movies")
-
-    if not r2_endpoint:
-        raise RuntimeError("R2_ENDPOINT_URL is not configured.")
 
     batch_uuid   = str(uuid.uuid4())
-    download_dir = f"/tmp/torrent-{batch_uuid}"
+    download_dir = f"/data/torrent-{batch_uuid}"
 
     try:
         validate_magnet(magnet_link)
@@ -598,7 +592,7 @@ def process_movie(magnet_link: str, audio_index: int = 0, audio_lang: Optional[s
         # -- Step 1: Download -------------------------------------------------
         download_msg_id = bot.send(
             title=f"{TH_DOWNLOAD} Download started",
-            description="Torrent download dispatched to Modal. Waiting on peers.",
+            description="Torrent download dispatched to Modal (CPU only). Waiting on peers.",
         )
         run_command(
             [
@@ -606,17 +600,14 @@ def process_movie(magnet_link: str, audio_index: int = 0, audio_lang: Optional[s
                 "--seed-time=0",
                 "--summary-interval=2",
                 "--max-overall-upload-limit=1K",
-                "--enable-dht6=false",         # IPv6 unavailable on Modal, don't waste time
-                # -- swarm/connection tuning --------------------------------------
-                # Defaults are conservative (aria2c assumes a shared home connection).
-                # Modal boxes sit on fat datacenter uplinks, so push concurrency hard.
-                "--bt-max-peers=200",          # default 55 — allow a much bigger swarm
+                "--enable-dht6=false",
+                "--bt-max-peers=200",
                 "--bt-request-peer-speed-limit=50M",
                 "--max-connection-per-server=16",
-                "--split=16",                  # parallel pieces per file
+                "--split=16",
                 "--min-split-size=1M",
                 "--bt-tracker-connect-timeout=5",
-                "--bt-stop-timeout=0",
+                "--bt-stop-timeout=1800",
                 f"--dir={download_dir}",
                 magnet_link,
             ],
@@ -633,6 +624,44 @@ def process_movie(magnet_link: str, audio_index: int = 0, audio_lang: Optional[s
                 color=DISCORD_COLOR_PRIMARY,
             )
 
+        shared_volume.commit()
+
+        transcode_movie.spawn(batch_uuid, download_dir, audio_index, audio_lang)
+
+    except Exception as exc:
+        bot.send(
+            title=f"{TH_ERROR} Download failed",
+            description=f"{'`'*3}\n{type(exc).__name__}: {exc}\n{'`'*3}",
+            color=DISCORD_COLOR_ERROR,
+        )
+        cleanup(download_dir)
+        shared_volume.commit()
+        raise
+
+@app.function(
+    image=transcoder_image,
+    gpu="T4",
+    timeout=86400,
+    secrets=[modal.Secret.from_name("tether-agent")],
+    volumes={"/data": shared_volume},
+)
+def transcode_movie(batch_uuid: str, download_dir: str, audio_index: int, audio_lang: Optional[str]) -> None:
+    shared_volume.reload()
+
+    os.environ["AWS_ACCESS_KEY_ID"]     = os.environ.get("R2_ACCESS_KEY_ID", "")
+    os.environ["AWS_SECRET_ACCESS_KEY"] = os.environ.get("R2_SECRET_ACCESS_KEY", "")
+
+    bot = DiscordBot(
+        token=os.environ.get("DISCORD_BOT_TOKEN"),
+        channel_id=os.environ.get("DISCORD_CHANNEL_ID"),
+    )
+    r2_endpoint = os.environ.get("R2_ENDPOINT_URL")
+    r2_bucket   = os.environ.get("R2_BUCKET", "movies")
+
+    if not r2_endpoint:
+        raise RuntimeError("R2_ENDPOINT_URL is not configured.")
+
+    try:
         # -- Step 2: Locate all video files, sorted by name -------------------
         video_files = sorted(
             glob.glob(f"{download_dir}/**/*.mkv", recursive=True)
@@ -665,6 +694,7 @@ def process_movie(magnet_link: str, audio_index: int = 0, audio_lang: Optional[s
         for i, source_file in enumerate(video_files, start=1):
             stem     = os.path.splitext(os.path.basename(source_file))[0]
             r2_key   = f"{batch_uuid}/{i}.mp4" if is_series else f"{batch_uuid}.mp4"
+            
             out_path = f"/tmp/{batch_uuid}_{i}.mp4"
             label    = f"{i}/{len(video_files)} — {stem}" if is_series else stem
 
@@ -677,7 +707,7 @@ def process_movie(magnet_link: str, audio_index: int = 0, audio_lang: Optional[s
                     r2_endpoint=r2_endpoint,
                     bot=bot,
                     label=label,
-		    audio_index=audio_index,
+                    audio_index=audio_index,
                     audio_lang=audio_lang,
                 )
                 uploaded.append(r2_key)
@@ -718,10 +748,8 @@ def process_movie(magnet_link: str, audio_index: int = 0, audio_lang: Optional[s
         raise
 
     finally:
-        # transcode_and_upload cleans up its own output files after each upload.
-        # Only the download directory needs to be removed here.
         cleanup(download_dir)
-
+        shared_volume.commit()
 
 # ---------------------------------------------------------------------------
 # HTTP trigger
@@ -759,5 +787,5 @@ def trigger_pipeline(data: Dict[str, Any]) -> Dict[str, str]:
     if audio_lang is not None and not isinstance(audio_lang, str):
         audio_lang = None
 
-    process_movie.spawn(magnet, audio_index, audio_lang)
+    download_movie.spawn(magnet, audio_index, audio_lang)
     return {"status": "Pipeline dispatched."}
