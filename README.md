@@ -1,4 +1,4 @@
-# Tether
+# ![Tether](https://studio.amansanoj.com/amansanoj/tether?format=banner)
 
 A personal watch-party server with sub-second synchronized playback, live chat, and a host dashboard. Built with [Bun](https://bun.sh) for both the backend runtime and frontend bundler.
 
